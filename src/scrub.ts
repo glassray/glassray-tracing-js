@@ -32,7 +32,7 @@ export const MAX_DEPTH_PLACEHOLDER = "[max depth]";
 /** Depth limit for plain data: only a guard against overflowing the stack. */
 const MAX_DATA_DEPTH = 100;
 
-/** Depth limit for a value too costly to walk in full (see `walkSize`). */
+/** Depth limit for a value too costly to walk in full (see `isCostly`). */
 const MAX_COSTLY_DEPTH = 8;
 
 /** Most entries a full walk may visit before `MAX_COSTLY_DEPTH` applies. */
@@ -42,31 +42,26 @@ const MAX_WALK_ENTRIES = 1_000_000;
 export const binaryPlaceholder = (bytes: Uint8Array): string => `[binary ${bytes.byteLength} bytes]`;
 
 /**
- * How many entries a full walk of `value` would visit. An object reached by
- * several paths counts once per path, as the walks copy it each time, but is
- * measured once, so this stays cheap when the walk itself would be exponential.
- * Infinite for a value that refers back to itself or is nested too deep.
+ * Rehearse a full walk of `value`, down to `MAX_DATA_DEPTH`. True when it would
+ * meet a reference back to an ancestor or visit more than `MAX_WALK_ENTRIES`.
+ * Stops at that many entries, so it stays cheap when the walk itself would be
+ * exponential (an object shared by many paths is copied once per path).
  */
-const walkSize = (value: unknown, depth: number, path: Set<object>, sizes: Map<object, number>): number => {
-  if (typeof value !== "object" || value === null || value instanceof Uint8Array) return 1;
-  const known = sizes.get(value);
-  if (known !== undefined) return known;
-  if (path.has(value) || depth >= MAX_DATA_DEPTH) return Infinity;
+const isCostly = (value: unknown, depth: number, path: Set<object>, count: { entries: number }): boolean => {
+  if (++count.entries > MAX_WALK_ENTRIES) return true;
+  if (typeof value !== "object" || value === null || value instanceof Uint8Array) return false;
+  if (path.has(value)) return true;
+  if (depth >= MAX_DATA_DEPTH) return false;
   path.add(value);
-  let size = 1;
-  for (const v of Object.values(value)) {
-    size += walkSize(v, depth + 1, path, sizes);
-    if (size > MAX_WALK_ENTRIES) return Infinity;
-  }
+  for (const v of Object.values(value)) if (isCostly(v, depth + 1, path, count)) return true;
   path.delete(value);
-  sizes.set(value, size);
-  return size;
+  return false;
 };
 
 /** How deep to walk `value` when scrubbing and serializing it. Never throws. */
 export const depthLimit = (value: unknown): number => {
   try {
-    return walkSize(value, 0, new Set(), new Map()) > MAX_WALK_ENTRIES ? MAX_COSTLY_DEPTH : MAX_DATA_DEPTH;
+    return isCostly(value, 0, new Set(), { entries: 0 }) ? MAX_COSTLY_DEPTH : MAX_DATA_DEPTH;
   } catch {
     return MAX_COSTLY_DEPTH;
   }
@@ -102,7 +97,7 @@ const scrubWalk = (
     const out: Record<string, unknown> = {};
     // An Error's name and message are not among its entries either.
     if (value instanceof Error) {
-      out.name = value.name;
+      out.name = scrubWalk(value.name, keyHint, depth + 1, maxDepth, seen);
       out.message = scrubWalk(value.message, keyHint, depth + 1, maxDepth, seen);
     }
     for (const [k, v] of Object.entries(value)) {

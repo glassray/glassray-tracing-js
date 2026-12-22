@@ -144,5 +144,13 @@ describe("redact hook", () => {
     const out = JSON.stringify(scrubValue(nested, "input.value"));
     expect(out).not.toContain("hunter2");
     expect(out).toContain("[max depth]");
+    // Everything above the limit is kept.
+    expect(out.match(/"n":/g)).toHaveLength(100);
+  });
+
+  it("scrubs a secret in an error's name", () => {
+    const err = new Error("boom");
+    Object.defineProperty(err, "name", { value: "sk_abc123", enumerable: false });
+    expect(JSON.stringify(scrubValue({ err }, "input.value"))).not.toContain("sk_abc123");
   });
 });
