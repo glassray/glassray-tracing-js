@@ -196,13 +196,14 @@ Fail-open, always: every public method is internally guarded — an SDK bug or a
 outage costs telemetry at worst, never a blocked or crashed agent. The bounds are
 documented because they're the trust signal:
 
-- Bounded queue: **100 traces / 20 MiB**, drop-oldest with a one-time warning.
+- Bounded queue: **100 traces / 64 MiB**, drop-oldest with a one-time warning.
 - **10 s** request timeout; gzip at ≥ 8 KiB; `429` honors `Retry-After` (at most **3**
-  requeues per trace, then dropped); `503`/network errors retried at most **2×** with
+  requeues per request, then the trace is dropped); `503`/network errors retried at most **2×** with
   jittered backoff; other 4xx dropped immediately; `401`/`403` warn once and mute the
   sender.
-- Per-field cap **32 KiB** (truncated with an explicit marker); whole-trace soft cap
-  **4 MiB** — structure, timing, and tokens always survive truncation.
+- **Content is sent whole**: no cap on a text, a step or a trace. A trace over 4 MiB goes as
+  several requests, split between steps, and Glassray joins them. What Glassray accepts is the
+  same as for any OpenTelemetry exporter.
 - No timer or socket holds the process open (everything is `unref`'d).
 - `glassray.stats()` → `{ sent, dropped: { byReason }, queued }` for accounting.
 

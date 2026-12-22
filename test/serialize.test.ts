@@ -1,20 +1,25 @@
 /*
- * Serializer coverage: the 32 KiB per-content-attribute cap
- * with its explicit truncation marker, the 4 MiB whole-trace soft cap
- * (largest contents truncated first, structure survives), and ONE golden
- * OTLP JSON snapshot — the wire contract the ingest normalizer reads.
+ * Serializer coverage: content is never cut, a large trace is split by span
+ * over several requests, and ONE golden OTLP JSON snapshot — the wire contract
+ * the ingest normalizer reads.
  */
 
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
-  MAX_CONTENT_BYTES,
-  MAX_TRACE_BYTES,
+  MAX_REQUEST_BYTES,
   SDK_VERSION,
   serializeTrace,
   type SerializeConfig,
 } from "../src/serialize.js";
 import type { SettledTrace, SpanRecord } from "../src/trace.js";
+
+/** Serialize a trace small enough for one request and return that body. */
+const serializeOne = (...args: Parameters<typeof serializeTrace>): string => {
+  const bodies = serializeTrace(...args);
+  expect(bodies).toHaveLength(1);
+  return bodies[0]!;
+};
 
 /** Serializer config with all switches at their defaults. */
 const cfg = (over: Partial<SerializeConfig> = {}): SerializeConfig => ({
@@ -84,25 +89,24 @@ const attrValues = (body: string, key: string): string[] => {
 
 const noWarn = () => {};
 
-describe("truncation caps", () => {
-  it("caps each content attribute at 32 KiB with an explicit marker", () => {
-    const big = "x".repeat(100_000);
-    const body = serializeTrace(
-      trace([span({ isRoot: true, kind: "agent", input: big, hasInput: true })]),
-      cfg(),
-      noWarn,
-    );
-    const [value] = attrValues(body, "input.value");
-    expect(value).toBeDefined();
-    expect(new TextEncoder().encode(value).length).toBeLessThanOrEqual(MAX_CONTENT_BYTES);
-    expect(value).toMatch(/…\[glassray:truncated \d+ bytes\]$/);
-  });
+/** The spans of one serialized body. */
+const spansOf = (body: string) =>
+  (
+    JSON.parse(body) as {
+      resourceSpans: {
+        scopeSpans: {
+          spans: { spanId: string; attributes: { key: string; value: { stringValue?: string } }[] }[];
+        }[];
+      }[];
+    }
+  ).resourceSpans.flatMap((rs) => rs.scopeSpans.flatMap((ss) => ss.spans));
 
-  it("keeps the whole trace under the 4 MiB soft cap, structure surviving", () => {
-    const chunk = "y".repeat(33 * 1024);
-    const spans: SpanRecord[] = [span({ isRoot: true, kind: "agent", name: "root" })];
-    for (let i = 0; i < 70; i++) {
-      spans.push(
+/** A trace of a root plus `n` tool steps, each with `chunk` as input and output. */
+const wideTrace = (n: number, chunk: string, over: Partial<SettledTrace> = {}): SettledTrace =>
+  trace(
+    [
+      span({ isRoot: true, kind: "agent", name: "root" }),
+      ...Array.from({ length: n }, (_, i) =>
         span({
           spanId: i.toString(16).padStart(16, "0"),
           parentSpanId: "1111111111111111",
@@ -113,17 +117,111 @@ describe("truncation caps", () => {
           output: chunk,
           hasOutput: true,
         }),
-      );
+      ),
+    ],
+    over,
+  );
+
+describe("large content", () => {
+  it("sends a long text, error message and deeply nested value whole", () => {
+    const big = "x".repeat(100_000);
+    let nested: unknown = "bottom";
+    for (let i = 0; i < 30; i++) nested = { n: nested };
+    const body = serializeOne(
+      trace([
+        span({ isRoot: true, kind: "agent", input: big, hasInput: true, output: nested, hasOutput: true, errorMessage: big }),
+      ]),
+      cfg(),
+      noWarn,
+    );
+    expect(attrValues(body, "input.value")).toEqual([big]);
+    expect(attrValues(body, "error.message")).toEqual([big]);
+    expect(attrValues(body, "output.value")).toEqual([JSON.stringify(nested)]);
+  });
+
+  it("splits a trace over the request size between spans, losing nothing", () => {
+    const chunk = "y".repeat(100_000);
+    const bodies = serializeTrace(wideTrace(50, chunk), cfg(), noWarn);
+    expect(bodies.length).toBeGreaterThan(1);
+    for (const body of bodies) expect(Buffer.byteLength(body)).toBeLessThanOrEqual(MAX_REQUEST_BYTES);
+    const all = bodies.flatMap(spansOf);
+    expect(all[0]?.spanId).toBe("1111111111111111");
+    expect(new Set(all.map((s) => s.spanId)).size).toBe(51);
+    expect(all).toHaveLength(51);
+    expect(bodies.flatMap((b) => attrValues(b, "input.value"))).toEqual(Array(50).fill(chunk));
+  });
+
+  it("sends a single span over the request size alone and whole", () => {
+    const huge = "z".repeat(MAX_REQUEST_BYTES + 1);
+    const bodies = serializeTrace(wideTrace(2, huge), cfg(), noWarn);
+    expect(bodies.map((b) => spansOf(b).length)).toEqual([1, 1, 1]);
+    expect(attrValues(bodies[1]!, "input.value")).toEqual([huge]);
+  });
+
+  it("repeats the trace's customer and custom attributes in every request, for ingest filters", () => {
+    const bodies = serializeTrace(
+      wideTrace(50, "y".repeat(100_000), { customer: "acme", attributes: { region: "eu" } }),
+      cfg({ customer: "default" }),
+      noWarn,
+    );
+    expect(bodies.length).toBeGreaterThan(1);
+    for (const body of bodies) {
+      expect(attrValues(body, "glassray.customer")).toEqual(["acme"]);
+      expect(attrValues(body, "region")).toEqual(["eu"]);
     }
-    const body = serializeTrace(trace(spans), cfg(), noWarn);
-    expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(MAX_TRACE_BYTES);
-    // Structure/timing survive: every span still present with its name.
-    const doc = JSON.parse(body) as {
-      resourceSpans: { scopeSpans: { spans: { name: string; startTimeUnixNano: string }[] }[] }[];
+  });
+
+  it("keeps dates and errors with scrubbing on, and still scrubs an error's message", () => {
+    const input = {
+      at: new Date(0),
+      bad: new Date("nope"),
+      err: new TypeError("boom"),
+      leak: new Error("key sk_abc123"),
     };
-    const wire = doc.resourceSpans.flatMap((rs) => rs.scopeSpans.flatMap((ss) => ss.spans));
-    expect(wire).toHaveLength(71);
-    expect(wire.every((s) => s.name.length > 0 && s.startTimeUnixNano.length > 0)).toBe(true);
+    const body = serializeOne(
+      trace([span({ isRoot: true, kind: "agent", input, hasInput: true })]),
+      cfg(),
+      noWarn,
+    );
+    expect(JSON.parse(attrValues(body, "input.value")[0]!)).toEqual({
+      at: "1970-01-01T00:00:00.000Z",
+      bad: "Invalid Date",
+      err: { name: "TypeError", message: "boom" },
+      leak: { name: "Error", message: expect.stringContaining("[scrubbed") },
+    });
+  });
+
+  it("does not blow up on objects shared by many paths", () => {
+    // 2^40 paths, but only 41 objects.
+    let v: unknown = { leaf: true };
+    for (let i = 0; i < 40; i++) v = { a: v, b: v };
+    const body = serializeOne(
+      trace([span({ isRoot: true, kind: "agent", input: v, hasInput: true })]),
+      cfg(),
+      noWarn,
+    );
+    expect(attrValues(body, "input.value")[0]).toContain("[max depth]");
+  });
+
+  it.each([true, false])("sends raw bytes as a short marker (scrubbing: %s)", (scrubbing) => {
+    const body = serializeOne(
+      trace([span({ isRoot: true, kind: "agent", input: { img: Buffer.alloc(5_000_000) }, hasInput: true })]),
+      cfg({ scrubbing }),
+      noWarn,
+    );
+    expect(attrValues(body, "input.value")).toEqual(['{"img":"[binary 5000000 bytes]"}']);
+  });
+
+  it("still bounds a value that refers back to itself", () => {
+    // Every node links to every other: walking all paths would never finish.
+    const nodes = Array.from({ length: 6 }, (): Record<string, unknown> => ({}));
+    for (const a of nodes) nodes.forEach((b, i) => (a[`n${i}`] = b));
+    const body = serializeOne(
+      trace([span({ isRoot: true, kind: "agent", input: nodes[0], hasInput: true })]),
+      cfg(),
+      noWarn,
+    );
+    expect(attrValues(body, "input.value")[0]).toContain("[circular]");
   });
 });
 
@@ -179,7 +277,7 @@ describe("golden OTLP JSON", () => {
       // never reach the wire — the golden snapshot asserts its absence.
       { sessionId: "sess-9", customer: "acme", flow: "refunds", environment: "staging" },
     );
-    const body = serializeTrace(
+    const body = serializeOne(
       fixture,
       cfg({ agent: "support-agent", customer: "default-co" }),
       noWarn,
@@ -206,7 +304,7 @@ describe("llm usage cost", () => {
   };
 
   it("emits glassray.usage.cost when cost is set on usage (overrides the platform estimate)", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([
         span({
           isRoot: true,
@@ -222,7 +320,7 @@ describe("llm usage cost", () => {
   });
 
   it("omits glassray.usage.cost when cost is unset (platform computes from tokens×price)", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "llm", model: "gpt-4o", usage: { inputTokens: 10, outputTokens: 5 } })]),
       cfg(),
       noWarn,
@@ -232,7 +330,7 @@ describe("llm usage cost", () => {
 
   it("omits an invalid cost (NaN / negative) so it can't override the platform estimate", () => {
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -0.01]) {
-      const body = serializeTrace(
+      const body = serializeOne(
         trace([span({ isRoot: true, kind: "llm", model: "gpt-4o", usage: { inputTokens: 10, cost: bad } })]),
         cfg(),
         noWarn,
@@ -242,7 +340,7 @@ describe("llm usage cost", () => {
   });
 
   it("emits a zero cost (a legitimate free/cached call)", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "llm", model: "gpt-4o", usage: { inputTokens: 10, cost: 0 } })]),
       cfg(),
       noWarn,
@@ -302,7 +400,7 @@ describe("custom attributes (APP-14941)", () => {
   };
 
   it("emits constructor-level attributes verbatim as resource attributes", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "agent" })]),
       cfg({ attributes: { environment: "production", region: "eu", replicas: 3, canary: true } }),
       noWarn,
@@ -315,7 +413,7 @@ describe("custom attributes (APP-14941)", () => {
   });
 
   it("emits per-trace attributes on the root span (override channel)", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "agent" })], {
         attributes: { merchantId: "acme-corp", branch: "master" },
       }),
@@ -329,7 +427,7 @@ describe("custom attributes (APP-14941)", () => {
 
   it("drops a reserved-namespace key and warns rather than shadowing the convention", () => {
     const warnings: string[] = [];
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "agent" })], {
         attributes: { "glassray.customer": "evil", "gen_ai.request.model": "spoof", keep: "yes" },
       }),
@@ -349,7 +447,7 @@ describe("custom attributes (APP-14941)", () => {
   });
 
   it("emits the customer's display fields beside the identifier, at the level the identifier rides", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "agent" })], {
         customer: "cus_1",
         customerProfile: { name: "Acme Corp", email: "ops@acme.com", domain: undefined },
@@ -380,18 +478,18 @@ describe("custom attributes (APP-14941)", () => {
       customer: "default-co",
       customerProfile: { name: "Default Co", email: undefined, domain: "default.co" },
     });
-    const same = serializeTrace(
+    const same = serializeOne(
       trace([span({ isRoot: true, kind: "agent" })], { customer: "default-co" }),
       defaults,
       noWarn,
     );
     expect(resourceAttrs(same)["glassray.customer.domain"]).toBe("default.co");
-    const none = serializeTrace(trace([span({ isRoot: true, kind: "agent" })]), defaults, noWarn);
+    const none = serializeOne(trace([span({ isRoot: true, kind: "agent" })]), defaults, noWarn);
     expect(resourceAttrs(none)["glassray.customer.domain"]).toBe("default.co");
   });
 
   it("skips non-scalar values (objects / arrays / null)", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "agent" })], {
         // Cast through unknown: the public type is scalar-only, but a JS caller
         // can still pass junk — it must be dropped, not serialized.
@@ -410,23 +508,18 @@ describe("custom attributes (APP-14941)", () => {
     expect(attrs.nil).toBeUndefined();
   });
 
-  it("truncates a long value by code points, never splitting a surrogate pair", () => {
-    // 300 emoji (each 1 code point, 2 UTF-16 units) — a naive slice(0,256) would
-    // cut mid-pair and emit a lone surrogate.
+  it("sends a long value whole", () => {
     const value = "😀".repeat(300);
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "agent" })], { attributes: { emojis: value } }),
       cfg(),
       noWarn,
     );
-    const out = String(rootSpanAttrs(body).emojis);
-    // Cut cleanly at 256 whole code points — every emoji intact, no lone surrogate.
-    expect([...out]).toHaveLength(256);
-    expect(out).toBe("😀".repeat(256));
+    expect(rootSpanAttrs(body).emojis).toBe(value);
   });
 
   it("emits an empty-string value rather than silently dropping it", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "agent" })], { attributes: { blank: "" } }),
       cfg(),
       noWarn,
@@ -435,7 +528,7 @@ describe("custom attributes (APP-14941)", () => {
   });
 
   it("adds no attributes when none are set (clean baseline)", () => {
-    const body = serializeTrace(trace([span({ isRoot: true, kind: "agent" })]), cfg(), noWarn);
+    const body = serializeOne(trace([span({ isRoot: true, kind: "agent" })]), cfg(), noWarn);
     const attrs = { ...resourceAttrs(body), ...rootSpanAttrs(body) };
     // Every emitted key is a reserved/convention one — no stray custom attr leaks.
     for (const key of Object.keys(attrs)) {
@@ -470,7 +563,7 @@ const resourceAttrs = (body: string): Record<string, unknown> => {
 
 describe("usage buckets + response metadata (cost-at-ingestion contract)", () => {
   it("emits Anthropic-convention cache keys for exclusive usage and the OpenAI key for inclusive", () => {
-    const exclusive = serializeTrace(
+    const exclusive = serializeOne(
       trace([span({ isRoot: true, kind: "llm", name: "chat", usage: { inputTokens: 200, outputTokens: 50, cacheReadTokens: 800, cacheWriteTokens: 100, convention: "exclusive" } })]),
       cfg(),
       noWarn,
@@ -480,7 +573,7 @@ describe("usage buckets + response metadata (cost-at-ingestion contract)", () =>
     expect(a["gen_ai.usage.cache_creation_input_tokens"]).toBe("100");
     expect(a["gen_ai.usage.cached_input_tokens"]).toBeUndefined();
 
-    const inclusive = serializeTrace(
+    const inclusive = serializeOne(
       trace([span({ isRoot: true, kind: "llm", name: "chat", usage: { inputTokens: 1000, outputTokens: 60, cacheReadTokens: 800, reasoningTokens: 40, convention: "inclusive" } })]),
       cfg(),
       noWarn,
@@ -496,7 +589,7 @@ describe("usage buckets + response metadata (cost-at-ingestion contract)", () =>
     // rides the cache-READ key spelling, so the read bucket is emitted as 0
     // under the inclusive key — otherwise ingest reads the lone Anthropic
     // write key as "exclusive" and never subtracts the cache from fresh input.
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([
         span({
           isRoot: true,
@@ -515,7 +608,7 @@ describe("usage buckets + response metadata (cost-at-ingestion contract)", () =>
   });
 
   it("emits response metadata, request parameters and system instructions on llm spans", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([
         span({
           isRoot: true,
@@ -541,7 +634,7 @@ describe("usage buckets + response metadata (cost-at-ingestion contract)", () =>
   });
 
   it("emits user.id on the root, service.version on the resource, and error.type beside error.message", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       trace([span({ isRoot: true, kind: "agent", name: "run", errorMessage: "boom", errorType: "TypeError" })], { userId: "u-42" }),
       cfg({ agent: "bot", version: "1.4.0" }),
       noWarn,
