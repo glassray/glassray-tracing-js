@@ -5,7 +5,12 @@
  * OTel batch exporter sends one, and ingest merges them by trace id.
  */
 
-import { CUSTOMER_PROFILE_ATTR, TRACE_ATTR, TRACE_OPERATION } from "./attributes.js";
+import {
+  CUSTOMER_PROFILE_ATTR,
+  TRACE_ATTR,
+  TRACE_OPERATION,
+  TRACE_STEP_NAMES_ATTR,
+} from "./attributes.js";
 import { extractRequestParams, toInputMessages, toOutputMessages } from "./capture.js";
 import type { CustomerProfile } from "./customer.js";
 import {
@@ -31,6 +36,9 @@ export const SDK_VERSION = "0.2.0";
  * under the 4.5 MB the hosted endpoint accepts per request.
  */
 export const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
+
+/** Most bytes of step names one request of a split trace repeats, as encoded in the body. */
+export const MAX_STEP_NAMES_BYTES = 128 * 1024;
 
 /** The subset of resolved config the serializer needs (metadata defaults + privacy switches). */
 export type SerializeConfig = {
@@ -246,6 +254,42 @@ const traceAttrs = (trace: SettledTrace, warn: Warner): OtlpAttr[] => {
   return attrs;
 };
 
+/** Bytes one name takes in the list, which is JSON inside the body's JSON. */
+const encodedNameBytes = (name: string): number =>
+  byteLength(JSON.stringify(JSON.stringify(name))) - 1;
+
+/**
+ * The names of a split trace's steps, the root's first, then each distinct step name once.
+ * Empty when the root's name can't be sent: ingest reads the first as the root's.
+ */
+const stepNamesAttr = (trace: SettledTrace, warn: Warner): OtlpAttr[] => {
+  const root: unknown = trace.spans.find((s) => s.isRoot)?.name;
+  // An untyped caller can leave a name out or pass another type.
+  const steps = trace.spans.filter((s) => !s.isRoot && typeof s.name === "string");
+  const names: string[] = [];
+  let bytes = 3; // the list's own brackets and quotes, less the comma the last name doesn't need
+  let leftOut = 0;
+  for (const name of [root, ...new Set(steps.map((s) => s.name))]) {
+    if (typeof name !== "string") return [];
+    const size = encodedNameBytes(name);
+    if (bytes + size > MAX_STEP_NAMES_BYTES) {
+      leftOut++;
+      if (names.length === 0) break;
+      continue;
+    }
+    names.push(name);
+    bytes += size;
+  }
+  if (leftOut > 0) {
+    warn(
+      "serialize.step_names",
+      "a trace over 4 MiB has step names too long to repeat in each request — a trace source filter on a step's name may keep only part of the trace",
+    );
+  }
+  if (names.length === 0) return [];
+  return [{ key: TRACE_STEP_NAMES_ATTR, value: { stringValue: JSON.stringify(names) } }];
+};
+
 /** Build one span's OTLP attribute list per its kind. */
 const buildSpanAttrs = (
   span: SpanRecord,
@@ -436,25 +480,38 @@ export const serializeTrace = (trace: SettledTrace, cfg: SerializeConfig, warn: 
     `${envelope.slice(0, at)}${parts.join(",")}${envelope.slice(at)}`;
 
   const envelopeBytes = byteLength(envelope);
+  const whole = spans.map((span) => JSON.stringify(span));
+  const sizes = whole.map((json) => byteLength(json) + 1);
+  const total = sizes.reduce((sum, size) => sum + size, envelopeBytes);
+  if (total <= MAX_REQUEST_BYTES || spans.length === 1) return [toBody(whole)];
+
+  // Ingest applies a source's filters to each request on its own, so every
+  // request repeats the trace's step names and the root span's customer and
+  // custom attributes. Without them a filter could keep half a trace, or store a
+  // blocked customer's later spans. A filter on an attribute only one step has
+  // (its model, say) still sees just the request that step is in.
+  const stepNames = stepNamesAttr(trace, warn);
+  const repeated = [...traceAttrs(trace, warn), ...stepNames];
   const bodies: string[] = [];
   let parts: string[] = [];
   let bytes = envelopeBytes;
-  for (const span of spans) {
-    let json = JSON.stringify(span);
-    let size = byteLength(json) + 1;
+  spans.forEach((span, i) => {
+    let json = whole[i]!;
+    let size = sizes[i]!;
     if (parts.length > 0 && bytes + size > MAX_REQUEST_BYTES) {
       bodies.push(toBody(parts));
       parts = [];
       bytes = envelopeBytes;
-      // Ingest applies a source's customer / attribute filter to each request
-      // on its own, so every later request repeats what the root span says.
-      // Without it, a blocked customer's later spans would be stored.
-      json = JSON.stringify({ ...span, attributes: [...span.attributes, ...traceAttrs(trace, warn)] });
+    }
+    if (parts.length === 0) {
+      // The trace's first span is the root, which already has its own metadata.
+      const extra = i === 0 ? stepNames : repeated;
+      json = JSON.stringify({ ...span, attributes: [...span.attributes, ...extra] });
       size = byteLength(json) + 1;
     }
     parts.push(json);
     bytes += size;
-  }
+  });
   bodies.push(toBody(parts));
   return bodies;
 };

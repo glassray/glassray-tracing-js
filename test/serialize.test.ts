@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   MAX_REQUEST_BYTES,
+  MAX_STEP_NAMES_BYTES,
   SDK_VERSION,
   serializeTrace,
   type SerializeConfig,
@@ -168,6 +169,74 @@ describe("large content", () => {
     for (const body of bodies) {
       expect(attrValues(body, "glassray.customer")).toEqual(["acme"]);
       expect(attrValues(body, "region")).toEqual(["eu"]);
+    }
+  });
+
+  it("repeats the step names in every request of a split trace, root first, and only then", () => {
+    const one = serializeTrace(wideTrace(2, "small"), cfg(), noWarn);
+    expect(one.flatMap((b) => attrValues(b, "glassray.trace.step_names"))).toEqual([]);
+    const huge = serializeTrace(
+      trace([span({ isRoot: true, kind: "agent", input: "z".repeat(MAX_REQUEST_BYTES + 1), hasInput: true })]),
+      cfg(),
+      noWarn,
+    );
+    expect(huge).toHaveLength(1);
+    expect(attrValues(huge[0]!, "glassray.trace.step_names")).toEqual([]);
+
+    const wide = wideTrace(50, "y".repeat(100_000));
+    wide.spans.at(-1)!.name = "search-kb";
+    wide.spans.at(-2)!.name = wide.spans[0]!.name; // a step named like the root is still a step
+    const bodies = serializeTrace(wide, cfg(), noWarn);
+    expect(bodies.length).toBeGreaterThan(1);
+    const names = [wide.spans[0]!.name, ...new Set(wide.spans.slice(1).map((s) => s.name))];
+    expect(names[0]).toBe(wide.spans[0]!.name);
+    for (const body of bodies) {
+      expect(attrValues(body, "glassray.trace.step_names")).toEqual([JSON.stringify(names)]);
+      expect(Buffer.byteLength(body)).toBeLessThanOrEqual(MAX_REQUEST_BYTES);
+    }
+  });
+
+  it("leaves out only the step names that don't fit", () => {
+    const wide = wideTrace(50, "y".repeat(100_000));
+    wide.spans[1]!.name = "n".repeat(MAX_STEP_NAMES_BYTES);
+    wide.spans.at(-1)!.name = "search-kb";
+    for (const body of serializeTrace(wide, cfg(), noWarn)) {
+      const [names] = attrValues(body, "glassray.trace.step_names");
+      expect(JSON.parse(names as string)).toContain("search-kb");
+    }
+  });
+
+  it("still sends a split trace with an unnamed step, or a root name too long to repeat", () => {
+    const unnamed = wideTrace(50, "y".repeat(100_000));
+    (unnamed.spans[1] as { name: unknown }).name = undefined;
+    const bodies = serializeTrace(unnamed, cfg(), noWarn);
+    expect(bodies.flatMap(spansOf)).toHaveLength(51);
+    for (const body of bodies) expect(attrValues(body, "glassray.trace.step_names")).toHaveLength(1);
+
+    // The longest root name that fits fills the list to exactly the limit.
+    const fits = wideTrace(50, "y".repeat(100_000));
+    fits.spans[0]!.name = "r".repeat(MAX_STEP_NAMES_BYTES - 8);
+    const [list] = attrValues(serializeTrace(fits, cfg(), noWarn)[0]!, "glassray.trace.step_names");
+    expect(Buffer.byteLength(JSON.stringify(list))).toBe(MAX_STEP_NAMES_BYTES);
+
+    const longRoot = wideTrace(50, "y".repeat(100_000));
+    longRoot.spans[0]!.name = "r".repeat(MAX_STEP_NAMES_BYTES - 7);
+    const warned: string[] = [];
+    const sent = serializeTrace(longRoot, cfg(), (scope) => void warned.push(scope));
+    expect(sent.flatMap(spansOf)).toHaveLength(51);
+    expect(sent.flatMap((b) => attrValues(b, "glassray.trace.step_names"))).toEqual([]);
+    expect(warned).toEqual(["serialize.step_names"]);
+  });
+
+  it("caps the repeated step names and warns", () => {
+    const wide = wideTrace(50, "y".repeat(100_000));
+    wide.spans.forEach((s, i) => (s.name = `${i}-${"n".repeat(10_000)}`));
+    const warned: string[] = [];
+    const bodies = serializeTrace(wide, cfg(), (scope) => void warned.push(scope));
+    expect(warned).toEqual(["serialize.step_names"]);
+    for (const body of bodies) {
+      const [names] = attrValues(body, "glassray.trace.step_names");
+      expect(Buffer.byteLength(JSON.stringify(names))).toBeLessThanOrEqual(MAX_STEP_NAMES_BYTES);
     }
   });
 
