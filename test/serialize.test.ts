@@ -185,9 +185,10 @@ describe("large content", () => {
 
     const wide = wideTrace(50, "y".repeat(100_000));
     wide.spans.at(-1)!.name = "search-kb";
+    wide.spans.at(-2)!.name = wide.spans[0]!.name; // a step named like the root is still a step
     const bodies = serializeTrace(wide, cfg(), noWarn);
     expect(bodies.length).toBeGreaterThan(1);
-    const names = [...new Set(wide.spans.map((s) => s.name))];
+    const names = [wide.spans[0]!.name, ...new Set(wide.spans.slice(1).map((s) => s.name))];
     expect(names[0]).toBe(wide.spans[0]!.name);
     for (const body of bodies) {
       expect(attrValues(body, "glassray.trace.step_names")).toEqual([JSON.stringify(names)]);
@@ -203,6 +204,22 @@ describe("large content", () => {
       const [names] = attrValues(body, "glassray.trace.step_names");
       expect(JSON.parse(names as string)).toContain("search-kb");
     }
+  });
+
+  it("still sends a split trace with an unnamed step, or a root name too long to repeat", () => {
+    const unnamed = wideTrace(50, "y".repeat(100_000));
+    (unnamed.spans[1] as { name: unknown }).name = undefined;
+    const bodies = serializeTrace(unnamed, cfg(), noWarn);
+    expect(bodies.flatMap(spansOf)).toHaveLength(51);
+    for (const body of bodies) expect(attrValues(body, "glassray.trace.step_names")).toHaveLength(1);
+
+    const longRoot = wideTrace(50, "y".repeat(100_000));
+    longRoot.spans[0]!.name = "r".repeat(MAX_STEP_NAMES_BYTES);
+    const warned: string[] = [];
+    const sent = serializeTrace(longRoot, cfg(), (scope) => void warned.push(scope));
+    expect(sent.flatMap(spansOf)).toHaveLength(51);
+    expect(sent.flatMap((b) => attrValues(b, "glassray.trace.step_names"))).toEqual([]);
+    expect(warned).toEqual(["serialize.step_names"]);
   });
 
   it("caps the repeated step names and warns", () => {

@@ -37,7 +37,7 @@ export const SDK_VERSION = "0.2.0";
  */
 export const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 
-/** Most bytes of step names one request of a split trace repeats. */
+/** Most bytes of step names one request of a split trace repeats, as encoded in the body. */
 export const MAX_STEP_NAMES_BYTES = 128 * 1024;
 
 /** The subset of resolved config the serializer needs (metadata defaults + privacy switches). */
@@ -254,16 +254,27 @@ const traceAttrs = (trace: SettledTrace, warn: Warner): OtlpAttr[] => {
   return attrs;
 };
 
-/** The names of a split trace's steps, the root's first, each distinct name once. */
-const stepNamesAttr = (trace: SettledTrace, warn: Warner): OtlpAttr => {
-  const names = [trace.spans.find((s) => s.isRoot)?.name ?? ""];
-  let bytes = byteLength(JSON.stringify(names));
-  const steps = new Set(trace.spans.filter((s) => !s.isRoot).map((s) => s.name));
+/** Bytes one name takes in the list, which is JSON inside the body's JSON. */
+const encodedNameBytes = (name: string): number =>
+  byteLength(JSON.stringify(JSON.stringify(name))) - 1;
+
+/**
+ * The names of a split trace's steps, the root's first, then each distinct step name once.
+ * Empty when the root's name can't be sent: ingest reads the first as the root's.
+ */
+const stepNamesAttr = (trace: SettledTrace, warn: Warner): OtlpAttr[] => {
+  const root: unknown = trace.spans.find((s) => s.isRoot)?.name;
+  // An untyped caller can leave a name out or pass another type.
+  const steps = trace.spans.filter((s) => !s.isRoot && typeof s.name === "string");
+  const names: string[] = [];
+  let bytes = 0;
   let leftOut = 0;
-  for (const name of steps) {
-    const size = byteLength(JSON.stringify(name)) + 1;
+  for (const name of [root, ...new Set(steps.map((s) => s.name))]) {
+    if (typeof name !== "string") return [];
+    const size = encodedNameBytes(name);
     if (bytes + size > MAX_STEP_NAMES_BYTES) {
       leftOut++;
+      if (names.length === 0) break;
       continue;
     }
     names.push(name);
@@ -272,10 +283,11 @@ const stepNamesAttr = (trace: SettledTrace, warn: Warner): OtlpAttr => {
   if (leftOut > 0) {
     warn(
       "serialize.step_names",
-      `a trace over 4 MiB has ${leftOut} step names too many to repeat in each request — a trace source filter on one of them may keep only part of the trace`,
+      "a trace over 4 MiB has step names too long to repeat in each request — a trace source filter on a step's name may keep only part of the trace",
     );
   }
-  return { key: TRACE_STEP_NAMES_ATTR, value: { stringValue: JSON.stringify(names) } };
+  if (names.length === 0) return [];
+  return [{ key: TRACE_STEP_NAMES_ATTR, value: { stringValue: JSON.stringify(names) } }];
 };
 
 /** Build one span's OTLP attribute list per its kind. */
@@ -479,7 +491,7 @@ export const serializeTrace = (trace: SettledTrace, cfg: SerializeConfig, warn: 
   // blocked customer's later spans. A filter on an attribute only one step has
   // (its model, say) still sees just the request that step is in.
   const stepNames = stepNamesAttr(trace, warn);
-  const repeated = [...traceAttrs(trace, warn), stepNames];
+  const repeated = [...traceAttrs(trace, warn), ...stepNames];
   const bodies: string[] = [];
   let parts: string[] = [];
   let bytes = envelopeBytes;
@@ -493,7 +505,7 @@ export const serializeTrace = (trace: SettledTrace, cfg: SerializeConfig, warn: 
     }
     if (parts.length === 0) {
       // The trace's first span is the root, which already has its own metadata.
-      const extra = i === 0 ? [stepNames] : repeated;
+      const extra = i === 0 ? stepNames : repeated;
       json = JSON.stringify({ ...span, attributes: [...span.attributes, ...extra] });
       size = byteLength(json) + 1;
     }
