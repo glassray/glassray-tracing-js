@@ -36,7 +36,7 @@ exports[`golden OTLP JSON > serializes one whole trace exactly as the ingest con
         {
           "scope": {
             "name": "@glassray/tracing",
-            "version": "0.2.0",
+            "version": "0.2.1",
           },
           "spans": [
             {
