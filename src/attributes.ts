@@ -100,6 +100,13 @@ export const CUSTOMER_PROFILE_ATTR = {
   GLASSRAY_CUSTOMER_DOMAIN: "glassray.customer.domain",
 } as const;
 
+/**
+ * Set only on a trace split over several requests: a JSON array of its step
+ * names, the root's first, on the first span of each request. Ingest checks a
+ * source's name filter against it, so every request gets the same answer.
+ */
+export const TRACE_STEP_NAMES_ATTR = "glassray.trace.step_names";
+
 /** `gen_ai.operation.name` values the SDK emits, per span kind. */
 export const TRACE_OPERATION = {
   INVOKE_AGENT: "invoke_agent",
