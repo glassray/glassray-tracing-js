@@ -175,6 +175,13 @@ describe("large content", () => {
   it("repeats the step names in every request of a split trace, root first, and only then", () => {
     const one = serializeTrace(wideTrace(2, "small"), cfg(), noWarn);
     expect(one.flatMap((b) => attrValues(b, "glassray.trace.step_names"))).toEqual([]);
+    const huge = serializeTrace(
+      trace([span({ isRoot: true, kind: "agent", input: "z".repeat(MAX_REQUEST_BYTES + 1), hasInput: true })]),
+      cfg(),
+      noWarn,
+    );
+    expect(huge).toHaveLength(1);
+    expect(attrValues(huge[0]!, "glassray.trace.step_names")).toEqual([]);
 
     const wide = wideTrace(50, "y".repeat(100_000));
     wide.spans.at(-1)!.name = "search-kb";
@@ -185,6 +192,16 @@ describe("large content", () => {
     for (const body of bodies) {
       expect(attrValues(body, "glassray.trace.step_names")).toEqual([JSON.stringify(names)]);
       expect(Buffer.byteLength(body)).toBeLessThanOrEqual(MAX_REQUEST_BYTES);
+    }
+  });
+
+  it("leaves out only the step names that don't fit", () => {
+    const wide = wideTrace(50, "y".repeat(100_000));
+    wide.spans[1]!.name = "n".repeat(MAX_STEP_NAMES_BYTES);
+    wide.spans.at(-1)!.name = "search-kb";
+    for (const body of serializeTrace(wide, cfg(), noWarn)) {
+      const [names] = attrValues(body, "glassray.trace.step_names");
+      expect(JSON.parse(names as string)).toContain("search-kb");
     }
   });
 

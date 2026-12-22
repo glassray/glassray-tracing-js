@@ -259,17 +259,21 @@ const stepNamesAttr = (trace: SettledTrace, warn: Warner): OtlpAttr => {
   const names = [trace.spans.find((s) => s.isRoot)?.name ?? ""];
   let bytes = byteLength(JSON.stringify(names));
   const steps = new Set(trace.spans.filter((s) => !s.isRoot).map((s) => s.name));
+  let leftOut = 0;
   for (const name of steps) {
     const size = byteLength(JSON.stringify(name)) + 1;
     if (bytes + size > MAX_STEP_NAMES_BYTES) {
-      warn(
-        "serialize.step_names",
-        "a trace over 4 MiB has too many different step names to repeat in each request — a trace source filter on a step's name may miss some of its steps",
-      );
-      break;
+      leftOut++;
+      continue;
     }
     names.push(name);
     bytes += size;
+  }
+  if (leftOut > 0) {
+    warn(
+      "serialize.step_names",
+      `a trace over 4 MiB has ${leftOut} step names too many to repeat in each request — a trace source filter on one of them may keep only part of the trace`,
+    );
   }
   return { key: TRACE_STEP_NAMES_ATTR, value: { stringValue: JSON.stringify(names) } };
 };
@@ -466,14 +470,14 @@ export const serializeTrace = (trace: SettledTrace, cfg: SerializeConfig, warn: 
   const envelopeBytes = byteLength(envelope);
   const whole = spans.map((span) => JSON.stringify(span));
   const sizes = whole.map((json) => byteLength(json) + 1);
-  if (sizes.reduce((sum, size) => sum + size, envelopeBytes) <= MAX_REQUEST_BYTES) {
-    return [toBody(whole)];
-  }
+  const total = sizes.reduce((sum, size) => sum + size, envelopeBytes);
+  if (total <= MAX_REQUEST_BYTES || spans.length === 1) return [toBody(whole)];
 
   // Ingest applies a source's filters to each request on its own, so every
-  // request says what they need: the trace's step names, and what the root span
-  // says about the customer. Without them a filter could keep half a trace, or
-  // store a blocked customer's later spans.
+  // request repeats the trace's step names and the root span's customer and
+  // custom attributes. Without them a filter could keep half a trace, or store a
+  // blocked customer's later spans. A filter on an attribute only one step has
+  // (its model, say) still sees just the request that step is in.
   const stepNames = stepNamesAttr(trace, warn);
   const repeated = [...traceAttrs(trace, warn), stepNames];
   const bodies: string[] = [];
