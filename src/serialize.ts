@@ -23,7 +23,7 @@ import type { Warner } from "./warn.js";
 export const SCOPE_NAME = "@glassray/tracing";
 
 /** SDK version stamped on the instrumentation scope — pinned to package.json by a test. */
-export const SDK_VERSION = "0.1.8";
+export const SDK_VERSION = "0.2.0";
 
 /**
  * Target size of one request, uncompressed. A trace over it is split between
