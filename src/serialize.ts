@@ -267,7 +267,7 @@ const stepNamesAttr = (trace: SettledTrace, warn: Warner): OtlpAttr[] => {
   // An untyped caller can leave a name out or pass another type.
   const steps = trace.spans.filter((s) => !s.isRoot && typeof s.name === "string");
   const names: string[] = [];
-  let bytes = 0;
+  let bytes = 3; // the list's own brackets and quotes, less the comma the last name doesn't need
   let leftOut = 0;
   for (const name of [root, ...new Set(steps.map((s) => s.name))]) {
     if (typeof name !== "string") return [];

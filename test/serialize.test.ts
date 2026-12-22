@@ -213,8 +213,14 @@ describe("large content", () => {
     expect(bodies.flatMap(spansOf)).toHaveLength(51);
     for (const body of bodies) expect(attrValues(body, "glassray.trace.step_names")).toHaveLength(1);
 
+    // The longest root name that fits fills the list to exactly the limit.
+    const fits = wideTrace(50, "y".repeat(100_000));
+    fits.spans[0]!.name = "r".repeat(MAX_STEP_NAMES_BYTES - 8);
+    const [list] = attrValues(serializeTrace(fits, cfg(), noWarn)[0]!, "glassray.trace.step_names");
+    expect(Buffer.byteLength(JSON.stringify(list))).toBe(MAX_STEP_NAMES_BYTES);
+
     const longRoot = wideTrace(50, "y".repeat(100_000));
-    longRoot.spans[0]!.name = "r".repeat(MAX_STEP_NAMES_BYTES);
+    longRoot.spans[0]!.name = "r".repeat(MAX_STEP_NAMES_BYTES - 7);
     const warned: string[] = [];
     const sent = serializeTrace(longRoot, cfg(), (scope) => void warned.push(scope));
     expect(sent.flatMap(spansOf)).toHaveLength(51);
@@ -230,7 +236,7 @@ describe("large content", () => {
     expect(warned).toEqual(["serialize.step_names"]);
     for (const body of bodies) {
       const [names] = attrValues(body, "glassray.trace.step_names");
-      expect(Buffer.byteLength(names as string)).toBeLessThanOrEqual(MAX_STEP_NAMES_BYTES);
+      expect(Buffer.byteLength(JSON.stringify(names))).toBeLessThanOrEqual(MAX_STEP_NAMES_BYTES);
     }
   });
 
