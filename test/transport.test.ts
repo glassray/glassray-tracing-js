@@ -21,13 +21,16 @@ const build = (fetchImpl: typeof fetch, extra: Partial<ConstructorParameters<typ
   return { transport, warns };
 };
 
+/** Fake only what the transport waits on: faking everything stalls Vitest 4 itself on Node 18. */
+const fakeClock = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
 afterEach(() => {
   vi.useRealTimers();
 });
 
 describe("429 rate limiting", () => {
   it("honors Retry-After: pauses the sender for the window, then requeues and sends", async () => {
-    vi.useFakeTimers();
+    fakeClock();
     const responses = [
       new Response(null, { status: 429, headers: { "retry-after": "60" } }),
       new Response(null, { status: 200 }),
@@ -51,7 +54,7 @@ describe("429 rate limiting", () => {
   });
 
   it("bounds pause-requeues: a persistently-429ing endpoint drops the trace, so flush can't hang", async () => {
-    vi.useFakeTimers();
+    fakeClock();
     const fetchMock = vi.fn(
       async () => new Response(null, { status: 429, headers: { "retry-after": "1" } }),
     );
