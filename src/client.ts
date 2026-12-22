@@ -163,8 +163,7 @@ export class Glassray {
   /** Settled-trace sink: privacy pipeline + OTLP serialization, then enqueue for delivery. */
   private handleSettle = (trace: SettledTrace): void => {
     try {
-      const body = serializeTrace(trace, this.config, this.warnLog);
-      this.transport.enqueue(body);
+      this.transport.enqueue(serializeTrace(trace, this.config, this.warnLog));
     } catch (err) {
       this.warnLog("client.serialize", `failed to serialize trace: ${String(err)}`);
       try {

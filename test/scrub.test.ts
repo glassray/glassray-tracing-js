@@ -10,6 +10,13 @@ import { REDACTION_FAILED_PLACEHOLDER, scrubValue } from "../src/scrub.js";
 import { serializeTrace, type SerializeConfig } from "../src/serialize.js";
 import type { SettledTrace } from "../src/trace.js";
 
+/** Serialize a trace small enough for one request and return that body. */
+const serializeOne = (...args: Parameters<typeof serializeTrace>): string => {
+  const bodies = serializeTrace(...args);
+  expect(bodies).toHaveLength(1);
+  return bodies[0]!;
+};
+
 /** One-root-span trace fixture carrying `input` as root input. */
 const traceWithInput = (input: unknown): SettledTrace => ({
   traceId: "0af7651916cd43dd8448eb211c80319c",
@@ -93,7 +100,7 @@ describe("scrub-by-default", () => {
   });
 
   it("scrubbing: false ships the raw structure", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       traceWithInput({ password: "hunter2" }),
       cfg({ scrubbing: false }),
       () => {},
@@ -104,7 +111,7 @@ describe("scrub-by-default", () => {
 
 describe("redact hook", () => {
   it("is fail-closed: a throwing hook withholds the value", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       traceWithInput({ note: "customer data" }),
       cfg({
         redact: () => {
@@ -117,11 +124,25 @@ describe("redact hook", () => {
   });
 
   it("replaces the value with whatever the hook returns", () => {
-    const body = serializeTrace(
+    const body = serializeOne(
       traceWithInput({ note: "secret" }),
       cfg({ redact: (key) => `<redacted ${key}>` }),
       () => {},
     );
     expect(inputValueOf(body)).toBe("<redacted input.value>");
+  });
+
+  it("scrubs a secret nested deep in plain data", () => {
+    let nested: unknown = { password: "hunter2" };
+    for (let i = 0; i < 30; i++) nested = { n: nested };
+    expect(JSON.stringify(scrubValue(nested, "input.value"))).not.toContain("hunter2");
+  });
+
+  it("withholds what lies past the depth limit instead of passing it through unscrubbed", () => {
+    let nested: unknown = { password: "hunter2" };
+    for (let i = 0; i < 150; i++) nested = { n: nested };
+    const out = JSON.stringify(scrubValue(nested, "input.value"));
+    expect(out).not.toContain("hunter2");
+    expect(out).toContain("[max depth]");
   });
 });

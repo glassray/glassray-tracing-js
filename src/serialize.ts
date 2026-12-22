@@ -1,15 +1,21 @@
 /*
- * SpanRecord[] → OTLP/HTTP JSON for one whole trace per request  * delivery contract). Applies the privacy pipeline (hide → scrub → redact)
- * to content attributes, is cycle-safe and depth-limited, and enforces the
- * client-side payload discipline: 32 KiB per content attribute, 4 MiB soft
- * cap per trace (largest span contents truncated first — structure, timing
- * and tokens always survive).
+ * SpanRecord[] → OTLP/HTTP JSON request bodies. Applies the privacy pipeline
+ * (hide → scrub → redact) to content attributes and is cycle-safe. Content is
+ * never cut: a large trace is split by span over several requests, the way an
+ * OTel batch exporter sends one, and ingest merges them by trace id.
  */
 
 import { CUSTOMER_PROFILE_ATTR, TRACE_ATTR, TRACE_OPERATION } from "./attributes.js";
 import { extractRequestParams, toInputMessages, toOutputMessages } from "./capture.js";
 import type { CustomerProfile } from "./customer.js";
-import { applyRedact, scrubValue, HIDDEN_PLACEHOLDER } from "./scrub.js";
+import {
+  applyRedact,
+  binaryPlaceholder,
+  depthLimit,
+  scrubValue,
+  HIDDEN_PLACEHOLDER,
+  MAX_DEPTH_PLACEHOLDER,
+} from "./scrub.js";
 import type { SettledTrace, SpanRecord } from "./trace.js";
 import type { Warner } from "./warn.js";
 
@@ -19,17 +25,12 @@ export const SCOPE_NAME = "@glassray/tracing";
 /** SDK version stamped on the instrumentation scope — pinned to package.json by a test. */
 export const SDK_VERSION = "0.1.8";
 
-/** Per-content-attribute cap: 32 KiB, truncate-don't-drop. */
-export const MAX_CONTENT_BYTES = 32 * 1024;
-
-/** Whole-trace soft cap: 4 MiB — over budget truncates largest span contents first. */
-export const MAX_TRACE_BYTES = 4 * 1024 * 1024;
-
-/** Floor a content attribute can be squeezed to under the whole-trace budget pass. */
-const MIN_CONTENT_BYTES = 256;
-
-/** Depth limit for the safe serializer walk. */
-const MAX_DEPTH = 8;
+/**
+ * Target size of one request, uncompressed. A trace over it is split between
+ * spans, never inside one: a span larger than this goes alone, whole. Kept
+ * under the 4.5 MB the hosted endpoint accepts per request.
+ */
+export const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 
 /** The subset of resolved config the serializer needs (metadata defaults + privacy switches). */
 export type SerializeConfig = {
@@ -68,9 +69,6 @@ const RESERVED_ATTRIBUTE_PREFIXES = [
   "deployment.",
 ] as const;
 
-/** Max chars of a custom attribute value emitted on the wire — these are filter facets, not content. */
-const MAX_ATTRIBUTE_VALUE_CHARS = 256;
-
 /** True when a custom-attribute key collides with a reserved namespace. */
 const isReservedAttributeKey = (key: string): boolean =>
   RESERVED_ATTRIBUTE_PREFIXES.some((p) => key.startsWith(p));
@@ -92,8 +90,7 @@ const putCustomerProfile = (
 
 /**
  * Emit a custom-attribute map onto `put`, verbatim (APP-14941). Skips reserved
- * keys (warned), non-scalar / non-finite values, and truncates long strings —
- * these attributes are meant to be low-cardinality filter facets, not content.
+ * keys (warned) and non-scalar / non-finite values.
  */
 const emitCustomAttributes = (
   put: (key: string, v: string | number | boolean) => void,
@@ -110,14 +107,7 @@ const emitCustomAttributes = (
       continue;
     }
     if (typeof raw === "string") {
-      // Truncate by Unicode code points, not UTF-16 code units, so a cut never
-      // splits a surrogate pair (emoji) into a dangling half on the wire.
-      const codePoints = Array.from(raw);
-      const v =
-        codePoints.length > MAX_ATTRIBUTE_VALUE_CHARS
-          ? codePoints.slice(0, MAX_ATTRIBUTE_VALUE_CHARS).join("")
-          : raw;
-      put(key, v);
+      put(key, raw);
     } else if (typeof raw === "number") {
       if (Number.isFinite(raw)) put(key, raw);
     } else if (typeof raw === "boolean") {
@@ -133,22 +123,23 @@ const byteLength = (s: string): number => Buffer.byteLength(s, "utf8");
 // ── Safe stringify ───────────────────────────────────────────────────────────
 
 /** Recursive JSON-safe copy: cycle markers, depth cap, everything else stringified. */
-const prepare = (value: unknown, depth: number, seen: WeakSet<object>): unknown => {
+const prepare = (value: unknown, depth: number, maxDepth: number, seen: WeakSet<object>): unknown => {
   if (value === null) return null;
   const t = typeof value;
   if (t === "string" || t === "number" || t === "boolean") return value;
   if (t === "bigint" || t === "function" || t === "symbol") return String(value);
   if (t === "undefined") return "undefined";
   const obj = value as object;
+  if (obj instanceof Uint8Array) return binaryPlaceholder(obj);
   if (seen.has(obj)) return "[circular]";
-  if (depth >= MAX_DEPTH) return "[max depth]";
+  if (depth >= maxDepth) return MAX_DEPTH_PLACEHOLDER;
   seen.add(obj);
   try {
-    if (Array.isArray(obj)) return obj.map((v) => prepare(v, depth + 1, seen));
-    if (obj instanceof Date) return obj.toISOString();
+    if (Array.isArray(obj)) return obj.map((v) => prepare(v, depth + 1, maxDepth, seen));
+    if (obj instanceof Date) return Number.isNaN(obj.getTime()) ? "Invalid Date" : obj.toISOString();
     if (obj instanceof Error) return { name: obj.name, message: obj.message };
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj)) out[k] = prepare(v, depth + 1, seen);
+    for (const [k, v] of Object.entries(obj)) out[k] = prepare(v, depth + 1, maxDepth, seen);
     return out;
   } finally {
     seen.delete(obj);
@@ -163,7 +154,7 @@ const prepare = (value: unknown, depth: number, seen: WeakSet<object>): unknown 
 export const safeStringify = (value: unknown): string => {
   try {
     if (typeof value === "string") return value;
-    const json = JSON.stringify(prepare(value, 0, new WeakSet()));
+    const json = JSON.stringify(prepare(value, 0, depthLimit(value), new WeakSet()));
     return json === undefined ? String(value) : json;
   } catch {
     try {
@@ -172,30 +163,6 @@ export const safeStringify = (value: unknown): string => {
       return "[unserializable]";
     }
   }
-};
-
-// ── Truncation ───────────────────────────────────────────────────────────────
-
-/** The explicit marker appended where content was cut, naming the bytes removed. */
-const truncationMarker = (removedBytes: number): string =>
-  `…[glassray:truncated ${removedBytes} bytes]`;
-
-/**
- * Truncate a string to at most `maxBytes` UTF-8 bytes, appending the
- * truncation marker (marker bytes are reserved inside the cap, so the
- * result never exceeds it).
- */
-export const truncateContent = (s: string, maxBytes: number): string => {
-  const total = byteLength(s);
-  if (total <= maxBytes) return s;
-  // Reserve room for the marker (removed-count digits included) inside the cap.
-  const reserve = 48;
-  let end = Math.max(0, Math.min(s.length, maxBytes - reserve));
-  while (end > 0 && byteLength(s.slice(0, end)) > maxBytes - reserve) {
-    end = Math.floor(end * 0.9);
-  }
-  const kept = s.slice(0, end);
-  return `${kept}${truncationMarker(total - byteLength(kept))}`;
 };
 
 // ── OTLP attribute plumbing ──────────────────────────────────────────────────
@@ -219,9 +186,6 @@ const attrValue = (v: string | number | boolean): OtlpAttr["value"] => {
   return { stringValue: v };
 };
 
-/** A content attribute's mutable holder — kept so the 4 MiB pass can re-truncate in place. */
-type ContentRef = { holder: { stringValue: string } };
-
 /** Epoch-ms → integer nanoseconds-since-epoch as a string (BigInt — ns overflow Number). */
 const msToNano = (ms: number): string => (BigInt(Math.round(ms)) * 1_000_000n).toString();
 
@@ -233,7 +197,7 @@ type Direction = "input" | "output";
 /**
  * Run the privacy pipeline over one content attribute and return its
  * final string: hide switch → scrub-by-default → fail-closed redact hook →
- * safe stringify → 32 KiB truncation. `undefined` means "emit nothing"
+ * safe stringify. `undefined` means "emit nothing"
  * (redact hook returned undefined).
  */
 const contentString = (
@@ -251,13 +215,12 @@ const contentString = (
     value = applyRedact(cfg.redact, key, value);
     if (value === undefined) return undefined;
   }
-  return truncateContent(safeStringify(value), MAX_CONTENT_BYTES);
+  return safeStringify(value);
 };
 
-/** Push a content attribute through the pipeline onto `attrs`, tracking its holder for the budget pass. */
+/** Push a content attribute through the pipeline onto `attrs`. */
 const pushContent = (
   attrs: OtlpAttr[],
-  refs: ContentRef[],
   key: string,
   raw: unknown,
   direction: Direction,
@@ -265,17 +228,29 @@ const pushContent = (
 ): void => {
   const s = contentString(key, raw, direction, cfg);
   if (s === undefined) return;
-  const holder = { stringValue: s };
-  attrs.push({ key, value: holder });
-  refs.push({ holder });
+  attrs.push({ key, value: { stringValue: s } });
 };
 
-/** Build one span's OTLP attribute list per its kind, collecting content refs. */
+/** The per-trace metadata and custom attributes (APP-14941), which override any resource-level default at ingest. */
+const traceAttrs = (trace: SettledTrace, warn: Warner): OtlpAttr[] => {
+  const attrs: OtlpAttr[] = [];
+  const put = (key: string, v: string | number | boolean | undefined): void => {
+    if (v !== undefined) attrs.push({ key, value: attrValue(v) });
+  };
+  put(TRACE_ATTR.GLASSRAY_CUSTOMER, trace.customer);
+  putCustomerProfile(put, trace.customerProfile);
+  put(TRACE_ATTR.GLASSRAY_FLOW, trace.flow);
+  put(TRACE_ATTR.USER_ID, trace.userId);
+  put(TRACE_ATTR.GLASSRAY_DEPTH, trace.depth);
+  emitCustomAttributes(put, trace.attributes, warn);
+  return attrs;
+};
+
+/** Build one span's OTLP attribute list per its kind. */
 const buildSpanAttrs = (
   span: SpanRecord,
   trace: SettledTrace,
   cfg: SerializeConfig,
-  refs: ContentRef[],
   warn: Warner,
 ): OtlpAttr[] => {
   const attrs: OtlpAttr[] = [];
@@ -357,7 +332,7 @@ const buildSpanAttrs = (
     put(TRACE_ATTR.GEN_AI_REQUEST_MAX_TOKENS, params?.maxTokens);
     put(TRACE_ATTR.GEN_AI_REQUEST_TOP_P, params?.topP);
     if (params?.systemInstructions !== undefined) {
-      pushContent(attrs, refs, TRACE_ATTR.GEN_AI_SYSTEM_INSTRUCTIONS, params.systemInstructions, "input", cfg);
+      pushContent(attrs, TRACE_ATTR.GEN_AI_SYSTEM_INSTRUCTIONS, params.systemInstructions, "input", cfg);
     }
   }
   // Only emit a finite, non-negative cost: an unvalidated `setUsage({ cost })`
@@ -372,37 +347,28 @@ const buildSpanAttrs = (
   }
 
   // Per-trace metadata overrides ride the ROOT span (root wins over resource).
-  if (span.isRoot) {
-    put(TRACE_ATTR.GLASSRAY_CUSTOMER, trace.customer);
-    putCustomerProfile(put, trace.customerProfile);
-    put(TRACE_ATTR.GLASSRAY_FLOW, trace.flow);
-    put(TRACE_ATTR.USER_ID, trace.userId);
-    put(TRACE_ATTR.GLASSRAY_DEPTH, trace.depth);
-    // Per-trace custom attributes (APP-14941) also ride the root span, so they
-    // override any resource-level default of the same key at ingest.
-    emitCustomAttributes(put, trace.attributes, warn);
-  }
+  if (span.isRoot) attrs.push(...traceAttrs(trace, warn));
 
   // Content: llm spans carry role+parts messages; everything else generic I/O.
   if (span.kind === "llm") {
     if (span.hasInput) {
-      pushContent(attrs, refs, TRACE_ATTR.GEN_AI_INPUT_MESSAGES, toInputMessages(span.input), "input", cfg);
+      pushContent(attrs, TRACE_ATTR.GEN_AI_INPUT_MESSAGES, toInputMessages(span.input), "input", cfg);
     }
     if (span.hasOutput) {
       const messages = toOutputMessages(span.output);
       if (messages) {
-        pushContent(attrs, refs, TRACE_ATTR.GEN_AI_OUTPUT_MESSAGES, messages, "output", cfg);
+        pushContent(attrs, TRACE_ATTR.GEN_AI_OUTPUT_MESSAGES, messages, "output", cfg);
       } else {
-        pushContent(attrs, refs, TRACE_ATTR.OUTPUT_VALUE, span.output, "output", cfg);
+        pushContent(attrs, TRACE_ATTR.OUTPUT_VALUE, span.output, "output", cfg);
       }
     }
   } else {
-    if (span.hasInput) pushContent(attrs, refs, TRACE_ATTR.INPUT_VALUE, span.input, "input", cfg);
-    if (span.hasOutput) pushContent(attrs, refs, TRACE_ATTR.OUTPUT_VALUE, span.output, "output", cfg);
+    if (span.hasInput) pushContent(attrs, TRACE_ATTR.INPUT_VALUE, span.input, "input", cfg);
+    if (span.hasOutput) pushContent(attrs, TRACE_ATTR.OUTPUT_VALUE, span.output, "output", cfg);
   }
 
   if (span.errorMessage !== undefined) {
-    put(TRACE_ATTR.ERROR_MESSAGE, truncateContent(span.errorMessage, MAX_CONTENT_BYTES));
+    put(TRACE_ATTR.ERROR_MESSAGE, span.errorMessage);
     put(TRACE_ATTR.ERROR_TYPE, span.errorType);
   }
   if (span.autoClosed) put(TRACE_ATTR.GLASSRAY_SPAN_AUTO_CLOSED, true);
@@ -413,13 +379,11 @@ const buildSpanAttrs = (
 // ── Trace serialization ──────────────────────────────────────────────────────
 
 /**
- * Serialize one settled trace into the OTLP/HTTP JSON request body the
- * Glassray ingest accepts — one whole trace per request. Applies the privacy
- * pipeline and both payload caps. Returns the JSON string.
+ * Serialize one settled trace into the OTLP/HTTP JSON request bodies the
+ * Glassray ingest accepts: one body for a trace up to `MAX_REQUEST_BYTES`,
+ * several for a larger one, root span first.
  */
-export const serializeTrace = (trace: SettledTrace, cfg: SerializeConfig, warn: Warner): string => {
-  const refs: ContentRef[] = [];
-
+export const serializeTrace = (trace: SettledTrace, cfg: SerializeConfig, warn: Warner): string[] => {
   const resourceAttrs: OtlpAttr[] = [];
   /** Append one resource attribute when its value is set. */
   const putResource = (key: string, v: string | undefined): void => {
@@ -453,43 +417,44 @@ export const serializeTrace = (trace: SettledTrace, cfg: SerializeConfig, warn: 
     kind: "SPAN_KIND_INTERNAL",
     startTimeUnixNano: msToNano(span.startMs),
     endTimeUnixNano: msToNano(span.endMs ?? span.startMs),
-    attributes: buildSpanAttrs(span, trace, cfg, refs, warn),
+    attributes: buildSpanAttrs(span, trace, cfg, warn),
     ...(span.errorMessage !== undefined ? { status: { code: "STATUS_CODE_ERROR" } } : {}),
   }));
 
-  const document = {
+  const envelope = JSON.stringify({
     resourceSpans: [
       {
         resource: { attributes: resourceAttrs },
-        scopeSpans: [{ scope: { name: SCOPE_NAME, version: SDK_VERSION }, spans }],
+        scopeSpans: [{ scope: { name: SCOPE_NAME, version: SDK_VERSION }, spans: [] }],
       },
     ],
-  };
+  });
+  // The empty `spans` array is the last one in the envelope: spans go inside it.
+  const at = envelope.lastIndexOf("[]") + 1;
+  /** Wrap already-serialized spans in the envelope. */
+  const toBody = (parts: string[]): string =>
+    `${envelope.slice(0, at)}${parts.join(",")}${envelope.slice(at)}`;
 
-  let body = JSON.stringify(document);
-  let bytes = byteLength(body);
-  if (bytes > MAX_TRACE_BYTES) {
-    // Greedy pass: shrink the largest content attributes first until the
-    // estimated savings cover the overshoot, then re-stringify once.
-    let excess = bytes - MAX_TRACE_BYTES;
-    const sized = refs
-      .map((ref) => ({ ref, size: byteLength(ref.holder.stringValue) }))
-      .sort((a, b) => b.size - a.size);
-    for (const { ref, size } of sized) {
-      if (excess <= 0) break;
-      if (size <= MIN_CONTENT_BYTES) continue;
-      const target = Math.max(MIN_CONTENT_BYTES, size - excess);
-      ref.holder.stringValue = truncateContent(ref.holder.stringValue, target);
-      excess -= size - byteLength(ref.holder.stringValue);
+  const envelopeBytes = byteLength(envelope);
+  const bodies: string[] = [];
+  let parts: string[] = [];
+  let bytes = envelopeBytes;
+  for (const span of spans) {
+    let json = JSON.stringify(span);
+    let size = byteLength(json) + 1;
+    if (parts.length > 0 && bytes + size > MAX_REQUEST_BYTES) {
+      bodies.push(toBody(parts));
+      parts = [];
+      bytes = envelopeBytes;
+      // Ingest applies a source's customer / attribute filter to each request
+      // on its own, so every later request repeats what the root span says.
+      // Without it, a blocked customer's later spans would be stored.
+      json = JSON.stringify({ ...span, attributes: [...span.attributes, ...traceAttrs(trace, warn)] });
+      size = byteLength(json) + 1;
     }
-    body = JSON.stringify(document);
-    bytes = byteLength(body);
-    if (bytes > MAX_TRACE_BYTES) {
-      warn(
-        "serialize.budget",
-        `trace ${trace.traceId} still ${bytes} bytes after truncation (soft cap ${MAX_TRACE_BYTES}) — sending anyway`,
-      );
-    }
+    parts.push(json);
+    bytes += size;
   }
-  return body;
+  bodies.push(toBody(parts));
+  return bodies;
 };

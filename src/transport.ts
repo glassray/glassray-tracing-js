@@ -20,9 +20,9 @@ const GZIP_THRESHOLD_BYTES = 8 * 1024;
 /** Per-request timeout. */
 const FETCH_TIMEOUT_MS = 10_000;
 
-/** Queue bounds — the documented trust numbers: 100 traces / 20 MiB. */
+/** Queue bounds — the documented trust numbers: 100 traces / 64 MiB. */
 const MAX_QUEUE_TRACES = 100;
-const MAX_QUEUE_BYTES = 20 * 1024 * 1024;
+const MAX_QUEUE_BYTES = 64 * 1024 * 1024;
 
 /** Retry attempts allowed after the first send, for 503/network failures only. */
 const MAX_RETRIES = 2;
@@ -36,7 +36,7 @@ const DEFAULT_RETRY_AFTER_MS = 5_000;
 /** Upper bound on how long a Retry-After header can pause the sender. */
 const MAX_RETRY_AFTER_MS = 5 * 60_000;
 
-/** Pause-requeues allowed per item on 429 before it drops as `rate_limited` — keeps `flush()` bounded. */
+/** Pause-requeues allowed per request on 429 before its trace drops as `rate_limited` — keeps `flush()` bounded. */
 const MAX_RATE_LIMIT_REQUEUES = 3;
 
 /** Public lifecycle/statistics shape returned by `glassray.stats()`. */
@@ -62,15 +62,24 @@ export type TransportOptions = {
   fetchTimeoutMs?: number;
 };
 
-/** One queued trace body awaiting send. */
-type QueueItem = {
+/** One request body of a queued trace. */
+type QueuePart = {
   body: string;
   bytes: number;
-  attempts: number;
-  /** Times this item was requeued after a 429 (capped at MAX_RATE_LIMIT_REQUEUES). */
-  pauses: number;
   /** Gzipped body, compressed once on the first large send and reused across attempts. */
   compressed?: Uint8Array;
+};
+
+/** One queued trace awaiting send: the requests still to make, in order. */
+type QueueItem = {
+  parts: QueuePart[];
+  /** Total size of the parts still to send. */
+  bytes: number;
+  /** Failed attempts and 429 requeues of the CURRENT part. */
+  attempts: number;
+  pauses: number;
+  /** Already counted as dropped (a part was refused as too large), though the rest is still sent. */
+  dropped: boolean;
 };
 
 /** Outcome of a single send attempt, driving the drain loop. */
@@ -128,8 +137,8 @@ export class Transport {
     this.droppedByReason[reason] = (this.droppedByReason[reason] ?? 0) + 1;
   }
 
-  /** Queue one serialized trace body for delivery. Never throws. */
-  enqueue(body: string): void {
+  /** Queue one serialized trace (its request bodies, in order) for delivery. Never throws. */
+  enqueue(bodies: string[]): void {
     try {
       if (this.opts.disabledReason) {
         this.recordDrop(this.opts.disabledReason);
@@ -143,8 +152,9 @@ export class Transport {
         this.recordDrop("auth");
         return;
       }
-      const bytes = Buffer.byteLength(body, "utf8");
-      this.queue.push({ body, bytes, attempts: 0, pauses: 0 });
+      const parts = bodies.map((body) => ({ body, bytes: Buffer.byteLength(body, "utf8") }));
+      const bytes = parts.reduce((sum, p) => sum + p.bytes, 0);
+      this.queue.push({ parts, bytes, attempts: 0, pauses: 0, dropped: false });
       this.queuedBytes += bytes;
       while (
         this.queue.length > 1 &&
@@ -153,7 +163,7 @@ export class Transport {
         const oldest = this.queue.shift();
         if (!oldest) break;
         this.queuedBytes -= oldest.bytes;
-        this.recordDrop("queue_overflow");
+        this.dropItem(oldest, "queue_overflow");
         this.opts.warn(
           "transport.overflow",
           `trace queue full (${this.maxTraces} traces / ${this.maxBytes} bytes) — dropping oldest`,
@@ -208,6 +218,24 @@ export class Transport {
       });
   }
 
+  /** Count a queued trace as dropped, once however many of its parts fail. */
+  private dropItem(item: QueueItem, reason: string): void {
+    if (!item.dropped) this.recordDrop(reason);
+    item.dropped = true;
+  }
+
+  /** Finish the item's current part and requeue the item at the head if more remain. Returns whether any do. */
+  private advance(item: QueueItem): boolean {
+    const done = item.parts.shift();
+    item.bytes -= done?.bytes ?? 0;
+    item.attempts = 0;
+    item.pauses = 0;
+    if (item.parts.length === 0) return false;
+    this.queue.unshift(item);
+    this.queuedBytes += item.bytes;
+    return true;
+  }
+
   /** Sequential sender: one in-flight request at a time, honoring pauses and backoff. */
   private async drain(): Promise<void> {
     while (this.queue.length > 0) {
@@ -217,7 +245,7 @@ export class Transport {
           const item = this.queue.shift();
           if (item) {
             this.queuedBytes -= item.bytes;
-            this.recordDrop("auth");
+            this.dropItem(item, "auth");
           }
         }
         return;
@@ -234,14 +262,14 @@ export class Transport {
       this.currentItem = null;
       switch (outcome) {
         case "sent":
-          this.sentCount += 1;
+          if (!this.advance(item) && !item.dropped) this.sentCount += 1;
           break;
         case "pause":
           // Rate limited: requeue at the head (bounded — a persistently-429ing
           // endpoint must not hang flush/shutdown); the loop sleeps out the window.
           item.pauses += 1;
           if (item.pauses > MAX_RATE_LIMIT_REQUEUES) {
-            this.recordDrop("rate_limited");
+            this.dropItem(item, "rate_limited");
             this.opts.warn(
               "transport.429",
               "trace dropped after repeated rate limiting (HTTP 429) — reduce send volume",
@@ -254,7 +282,7 @@ export class Transport {
         case "retry": {
           item.attempts += 1;
           if (item.attempts > MAX_RETRIES) {
-            this.recordDrop("retry_exhausted");
+            this.dropItem(item, "retry_exhausted");
             this.opts.warn(
               "transport.retry",
               "trace dropped after repeated network/503 failures — is the endpoint reachable?",
@@ -269,18 +297,23 @@ export class Transport {
         }
         case "drop-auth":
           this.muted = true;
-          this.recordDrop("auth");
+          this.dropItem(item, "auth");
           this.opts.warn(
             "transport.auth",
             "Glassray rejected the API key (401/403) — sending muted; check GLASSRAY_API_KEY",
           );
           break;
         case "drop-413":
-          this.recordDrop("payload_too_large");
-          this.opts.warn("transport.413", "trace rejected as too large (HTTP 413) — dropped");
+          // Only this request is too large; the trace's other spans still go.
+          this.dropItem(item, "payload_too_large");
+          this.opts.warn(
+            "transport.413",
+            "part of a trace was rejected as too large (HTTP 413) — those steps are missing in Glassray",
+          );
+          this.advance(item);
           break;
         case "drop-4xx":
-          this.recordDrop("client_error");
+          this.dropItem(item, "client_error");
           this.opts.warn("transport.4xx", "Glassray rejected a trace (4xx) — dropped");
           break;
       }
@@ -290,7 +323,8 @@ export class Transport {
   /** One POST attempt: gzip large bodies, 10 s abort, map the response to an outcome. */
   private async sendOnce(item: QueueItem): Promise<SendOutcome> {
     const fetchImpl = this.opts.fetchImpl;
-    if (!fetchImpl) return "drop-4xx";
+    const part = item.parts[0];
+    if (!fetchImpl || !part) return "drop-4xx";
 
     const controller = new AbortController();
     const timeoutMs = this.opts.fetchTimeoutMs ?? FETCH_TIMEOUT_MS;
@@ -301,11 +335,11 @@ export class Transport {
         "content-type": "application/json",
         authorization: `Bearer ${this.opts.apiKey ?? ""}`,
       };
-      let payload: string | Uint8Array = item.body;
-      if (item.bytes >= GZIP_THRESHOLD_BYTES) {
+      let payload: string | Uint8Array = part.body;
+      if (part.bytes >= GZIP_THRESHOLD_BYTES) {
         // Compress once per item; retry/pause attempts reuse the same bytes.
-        item.compressed ??= await gzipAsync(item.body);
-        payload = item.compressed;
+        part.compressed ??= await gzipAsync(part.body);
+        payload = part.compressed;
         headers["content-encoding"] = "gzip";
       }
       const res = await fetchImpl(this.opts.endpoint, {
